@@ -6,7 +6,7 @@ import time
 import uuid
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from .benchmark import BenchmarkStats
 from decider import Decider, DecisionContext, AlwaysTrueDecider
@@ -48,6 +48,58 @@ class BranchState:
     )
 
 
+@dataclass
+class PathChange:
+    """One path that differs between two snapshots."""
+
+    path: str
+    change_type: str  # "added", "deleted" or "modified"
+    file_type: str = "regular"
+
+
+@dataclass
+class ProcessChange:
+    """One process that differs between two snapshots.
+
+    ``process`` describes it (e.g. ``ppid``, ``pgid``, ``comm``) and
+    ``changes`` lists its changed fields as ``{"field", "previous", "new"}``.
+    """
+
+    pid: int
+    change_type: str  # "added", "deleted" or "modified"
+    process: Dict[str, Any] = field(default_factory=dict)
+    changes: List[Dict[str, Any]] = field(default_factory=list)
+
+
+@dataclass
+class SnapshotDiff:
+    """What changed from one snapshot to another, under ``directory``."""
+
+    from_snapshot_id: str
+    to_snapshot_id: str
+    directory: str
+    paths: List[PathChange] = field(default_factory=list)
+    processes: List[ProcessChange] = field(default_factory=list)
+
+
+@dataclass
+class PathRevision:
+    """A snapshot that changed a path, with the change as unified-diff lines."""
+
+    snapshot_id: str
+    change_type: str  # "added", "deleted" or "modified"
+    diff: List[str] = field(default_factory=list)
+
+
+@dataclass
+class PathBlame:
+    """The snapshots that changed ``path`` on the way to ``snapshot_id``, in backend order."""
+
+    path: str
+    snapshot_id: str
+    revisions: List[PathRevision] = field(default_factory=list)
+
+
 class EnvironmentManager(ABC):
     """
     Base snapshot/restore capability shared by every backend.
@@ -79,11 +131,14 @@ class EnvironmentManager(ABC):
         self._current_branch_id = DEFAULT_BRANCH_ID
 
         self.is_cleaned_up: bool = False
+        # False for a manager attached to resources it does not own: garbage
+        # collection then leaves them, and only an explicit cleanup() acts.
+        self._cleanup_on_del: bool = True
         self.decider: Decider = decider if decider is not None else AlwaysTrueDecider()
 
     def __del__(self):
-        """Best-effort fallback cleanup for a fully constructed manager."""
-        if not getattr(self, "is_cleaned_up", True):
+        """Best-effort fallback cleanup for a fully constructed manager that owns its resources."""
+        if not getattr(self, "is_cleaned_up", True) and getattr(self, "_cleanup_on_del", True):
             logger.info("EnvironmentManager is being deleted, performing cleanup...")
             self.cleanup()
 
@@ -600,6 +655,96 @@ class EnvironmentManager(ABC):
         """
         logger.warning("_core_copy not implemented in %s backend.", self.backend_name)
         return False, "Not implemented."
+
+    # ------------------------------------------------------------------
+    # Snapshot queries
+    # ------------------------------------------------------------------
+
+    def diff_snapshots(
+        self,
+        from_snapshot_id: str,
+        to_snapshot_id: str,
+        directory: Optional[str] = None,
+    ) -> Optional[SnapshotDiff]:
+        """Compare two physical snapshots; ``directory`` limits the comparison.
+
+        Snapshots are immutable, so no branch is locked or changed. Returns
+        None when a snapshot is unknown or virtual, or the backend fails.
+        """
+        if not self._check_queryable(from_snapshot_id, to_snapshot_id):
+            return None
+        start = time.time()
+        try:
+            diff = self._core_diff_snapshots(from_snapshot_id, to_snapshot_id, directory)
+        except Exception as exc:
+            logger.error("Diff of %s and %s failed: %s", from_snapshot_id, to_snapshot_id, exc)
+            return None
+        if diff is None:
+            return None
+        self._stats.add_entry(
+            "diff",
+            f"{from_snapshot_id}..{to_snapshot_id}",
+            time.time() - start,
+            branch_id="-",  # not tied to a branch
+        )
+        return diff
+
+    def blame(self, snapshot_id: str, path: str) -> Optional[PathBlame]:
+        """List the snapshots that changed ``path`` on the way to ``snapshot_id``.
+
+        ``path`` is a path inside the environment. Returns None when the
+        snapshot is unknown or virtual, or the backend fails.
+        """
+        if not self._check_queryable(snapshot_id):
+            return None
+        start = time.time()
+        try:
+            blame = self._core_blame(snapshot_id, path)
+        except Exception as exc:
+            logger.error("Blame of %s at %s failed: %s", path, snapshot_id, exc)
+            return None
+        if blame is None:
+            return None
+        self._stats.add_entry("blame", snapshot_id, time.time() - start, branch_id="-")
+        return blame
+
+    def _check_queryable(self, *snapshot_ids: str) -> bool:
+        """Snapshot queries need registered physical snapshots."""
+        with self._state_lock:
+            for snapshot_id in snapshot_ids:
+                if snapshot_id in self.snapshots:
+                    continue
+                node = self.snapshot_graph.get(snapshot_id)
+                if node is not None and node.is_virtual:
+                    logger.error("Snapshot %s is virtual; queries need a physical snapshot.", snapshot_id)
+                else:
+                    logger.error("Snapshot %s not found.", snapshot_id)
+                return False
+        return True
+
+    def _core_diff_snapshots(
+        self,
+        from_snapshot_id: str,
+        to_snapshot_id: str,
+        directory: Optional[str],
+    ) -> Optional[SnapshotDiff]:
+        """Backend hook: compare two registered physical snapshots.
+
+        ``directory`` is None for the backend's default scope. Return None on
+        failure, after logging the reason. Must not change controller state;
+        the template records the benchmark entry.
+        """
+        logger.warning("_core_diff_snapshots not implemented in %s backend.", self.backend_name)
+        return None
+
+    def _core_blame(self, snapshot_id: str, path: str) -> Optional[PathBlame]:
+        """Backend hook: history of ``path`` up to a registered physical snapshot.
+
+        Return None on failure, after logging the reason. Must not change
+        controller state; the template records the benchmark entry.
+        """
+        logger.warning("_core_blame not implemented in %s backend.", self.backend_name)
+        return None
 
     def list_snapshots(self) -> List[str]:
         with self._state_lock:

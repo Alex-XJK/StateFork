@@ -10,8 +10,16 @@ import uuid
 import logging
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import Optional, List
-from .base_env_manager import DEFAULT_BRANCH_ID, SnapshotNode
+from typing import Any, Dict, Optional, List
+from .base_env_manager import (
+    DEFAULT_BRANCH_ID,
+    PathBlame,
+    PathChange,
+    PathRevision,
+    ProcessChange,
+    SnapshotDiff,
+    SnapshotNode,
+)
 from .forkable_env_manager import EnvironmentBranch, ForkableEnvironmentManager
 from .benchmark import Calculator
 from decider import Decider
@@ -47,7 +55,13 @@ def _resolve_bin(name: str, env_var: str) -> str:
 WAYPOINT_BIN = _resolve_bin("waypoint", "WAYPOINT_BIN")
 
 
-def _run_waypoint(args: list[str], **kwargs):
+def _run_waypoint(
+    args: list[str],
+    *,
+    cmd_prefix: Optional[str] = None,
+    env_overrides: Optional[Dict[str, str]] = None,
+    **kwargs,
+):
     if not (os.path.isfile(WAYPOINT_BIN) and os.access(WAYPOINT_BIN, os.X_OK)):
         raise FileNotFoundError(
             f"Waypoint binary not found or not executable: {WAYPOINT_BIN}. "
@@ -56,14 +70,38 @@ def _run_waypoint(args: list[str], **kwargs):
             f"symlink it into {STATEFORK_ROOT}."
         )
     # Waypoint needs root (buildah overlay mount, CRIU, overlay/chroot). Callers
-    # (e.g. Harbor) request privilege escalation via WAYPOINT_CMD_PREFIX, e.g.
-    # "sudo -n -E". Empty/unset => run the binary directly (unchanged behavior).
-    prefix = shlex.split(os.environ.get("WAYPOINT_CMD_PREFIX", ""))
+    # (e.g. Harbor) request privilege escalation with a prefix such as
+    # "sudo -n -E": ``cmd_prefix``, else WAYPOINT_CMD_PREFIX. Empty/unset => run
+    # the binary directly (unchanged behavior).
+    raw_prefix = cmd_prefix if cmd_prefix is not None else os.environ.get("WAYPOINT_CMD_PREFIX", "")
+    if env_overrides:
+        kwargs["env"] = {**(kwargs.get("env") or os.environ), **env_overrides}
     return subprocess.run(
-        [*prefix, WAYPOINT_BIN, *args],
+        [*shlex.split(raw_prefix), WAYPOINT_BIN, *args],
         cwd=STATEFORK_ROOT,
         **kwargs,
     )
+
+
+def _sessions_dir_env(sessions_dir: Optional[str]) -> Optional[Dict[str, str]]:
+    return {"WAYPOINT_SESSIONS_DIR": sessions_dir} if sessions_dir is not None else None
+
+
+def _warn_if_prefix_drops_env(cmd_prefix: Optional[str]) -> None:
+    """Per-manager settings travel in the environment, which plain sudo drops."""
+    argv = shlex.split(cmd_prefix if cmd_prefix is not None else os.environ.get("WAYPOINT_CMD_PREFIX", ""))
+    if not argv or os.path.basename(argv[0]) != "sudo":
+        return
+    keeps = any(
+        a == "-E" or a.startswith("--preserve-env") or (a.startswith("-") and not a.startswith("--") and "E" in a)
+        for a in argv[1:]
+    )
+    if not keeps:
+        logger.warning(
+            "Waypoint prefix %r does not keep the environment (sudo -E): "
+            "sessions_dir and preserve_session will not reach waypoint.",
+            " ".join(argv),
+        )
 
 
 # The `main` fork is the first fork of every session, created by `init --shell`
@@ -239,15 +277,54 @@ class WaypointAttachManager(ForkableEnvironmentManager[WaypointFork]):
     anything is destroyed, so a failed restore leaves the current environment
     untouched. Additional live materialization is exposed only through the
     stronger :class:`ForkableEnvironmentManager` capability.
+
+    ``snapshot_on_attach=False`` attaches without the initial snapshot, e.g.
+    to a session whose forks have all stopped: ``fork()``, the named-branch
+    verbs, ``diff_snapshots()``, ``blame()`` and ``cleanup()`` work, while
+    ``snapshot()`` and ``exec_command()`` fail until ``restore()`` makes a
+    branch current. Checkpoints created after the attach become usable after
+    :meth:`sync_snapshot_tree`.
+
+    An attach manager does not own the session unless ``owns_session``:
+    garbage collection leaves the session, and only an explicit ``cleanup()``
+    tears it down.
+
+    Per-manager settings; ``None`` keeps the process-wide variable in brackets:
+
+    * ``cmd_prefix`` (``WAYPOINT_CMD_PREFIX``): argv prefix for every command,
+      e.g. ``"sudo -n -E"``.
+    * ``sessions_dir`` (``WAYPOINT_SESSIONS_DIR``): where the session lives.
+    * ``preserve_session`` (``WAYPOINT_PRESERVE_SESSION_ON_CLEANUP``): whether
+      ``cleanup()`` keeps the session's checkpoints on disk. A public
+      attribute, so the owner can decide when it stops the session.
+
+    ``sessions_dir`` and ``preserve_session`` are passed in the environment,
+    so a sudo prefix must keep it (``-E``).
     """
+
+    # Class-level defaults: a manager made with __new__ (tests) runs commands
+    # exactly as before.
+    _cmd_prefix: Optional[str] = None
+    _sessions_dir: Optional[str] = None
+    preserve_session: Optional[bool] = None
 
     def __init__(self,
                  session_id: str,
                  target_pid: Optional[int] = None,
                  decider: Optional[Decider] = None,
+                 *,
+                 snapshot_on_attach: bool = True,
+                 owns_session: bool = False,
+                 cmd_prefix: Optional[str] = None,
+                 sessions_dir: Optional[str] = None,
+                 preserve_session: Optional[bool] = None,
                  ):
         super().__init__(backend_name="Waypoint", decider=decider)
         self.session_id = session_id
+        self._cleanup_on_del = owns_session
+        self._cmd_prefix = cmd_prefix
+        self._sessions_dir = sessions_dir
+        self.preserve_session = preserve_session
         # target_pid is obsolete in the fork model (a fork *is* its process
         # tree); accepted but ignored so older callers keep working.
         if target_pid is not None:
@@ -259,6 +336,8 @@ class WaypointAttachManager(ForkableEnvironmentManager[WaypointFork]):
             # Nothing was created on the Waypoint side; skip __del__ cleanup.
             self.is_cleaned_up = True
             raise
+        if sessions_dir is not None or preserve_session is not None:
+            _warn_if_prefix_drops_env(cmd_prefix)
 
         logger.info(f"Attaching to Waypoint session {self.session_id}...")
 
@@ -267,6 +346,13 @@ class WaypointAttachManager(ForkableEnvironmentManager[WaypointFork]):
         # starts with its full history rather than a blank tree.
         self.sync_snapshot_tree()
         self.list_branches()
+
+        if not snapshot_on_attach:
+            with self._state_lock:
+                if self.current_branch_id not in self._live_branches:
+                    # No live `main`: the current-branch verbs fail cleanly.
+                    self._get_branch_state().active = False
+            return
 
         # The initial snapshot parents onto whatever the current fork already
         # sits on (None when the session had no checkpoints yet).
@@ -298,6 +384,44 @@ class WaypointAttachManager(ForkableEnvironmentManager[WaypointFork]):
                     base_snapshot_id=sid,
                 )
 
+    def _waypoint(
+        self,
+        args: List[str],
+        *,
+        env_overrides: Optional[Dict[str, str]] = None,
+        **kwargs,
+    ) -> subprocess.CompletedProcess:
+        """Run one waypoint command with this manager's prefix and sessions directory."""
+        env = dict(_sessions_dir_env(self._sessions_dir) or {})
+        env.update(env_overrides or {})
+        return _run_waypoint(
+            args,
+            cmd_prefix=self._cmd_prefix,
+            env_overrides=env or None,
+            **kwargs,
+        )
+
+    def _waypoint_json(self, args: List[str]) -> Optional[Any]:
+        """One waypoint command whose stdout is JSON, or None after logging why.
+
+        Waypoint prints its errors to stdout and exits 1, so the exit status is
+        checked before stdout is parsed.
+        """
+        try:
+            proc = self._waypoint(
+                args,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=True,
+            )
+            return json.loads(proc.stdout)
+        except subprocess.CalledProcessError as e:
+            logger.error(f"Waypoint {args[0]} failed: {_cpe_detail(e)}")
+        except json.JSONDecodeError as e:
+            logger.error(f"Waypoint {args[0]} returned invalid JSON: {e}")
+        return None
+
     def _snapshot_waypoint(
         self,
         branch_id: str,
@@ -311,7 +435,7 @@ class WaypointAttachManager(ForkableEnvironmentManager[WaypointFork]):
             args.append("--park")
         start = time.time()
         try:
-            _run_waypoint(
+            self._waypoint(
                 args,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -340,19 +464,25 @@ class WaypointAttachManager(ForkableEnvironmentManager[WaypointFork]):
 
     def _core_cleanup(self) -> bool:
         logger.info("Shutting down Waypoint environment...")
+        preserve = (
+            None if self.preserve_session is None
+            else {"WAYPOINT_PRESERVE_SESSION_ON_CLEANUP": "true" if self.preserve_session else "false"}
+        )
         try:
-            _run_waypoint(
+            self._waypoint(
                 ["cleanup", self.session_id],
                 check=True,
+                env_overrides=preserve,
             )
             return True
         except subprocess.CalledProcessError as e:
             logger.error(f"Waypoint cleanup failed: {e}")
             logger.info("Attempting force cleanup...")
             try:
-                _run_waypoint(
+                self._waypoint(
                     ["cleanup", self.session_id, "--force"],
                     check=True,
+                    env_overrides=preserve,
                 )
                 return True
             except subprocess.CalledProcessError as e:
@@ -385,7 +515,7 @@ class WaypointAttachManager(ForkableEnvironmentManager[WaypointFork]):
                 args += ["--id", fork_id]
             start = time.time()
             try:
-                proc = _run_waypoint(
+                proc = self._waypoint(
                     args,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
@@ -421,7 +551,7 @@ class WaypointAttachManager(ForkableEnvironmentManager[WaypointFork]):
         cmd_str = command if isinstance(command, str) else shlex.join(command)
 
         try:
-            proc = _run_waypoint(
+            proc = self._waypoint(
                 ["exec", self.session_id, fork_id, "--", cmd_str],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -470,7 +600,7 @@ class WaypointAttachManager(ForkableEnvironmentManager[WaypointFork]):
             else ["cp", self.session_id, fork_ref, host_path]
         )
         try:
-            _run_waypoint(
+            self._waypoint(
                 args,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -486,7 +616,7 @@ class WaypointAttachManager(ForkableEnvironmentManager[WaypointFork]):
     def _core_discard_branch(self, branch_id: str) -> bool:
         """Destroy one Waypoint fork and its private layers."""
         try:
-            _run_waypoint(
+            self._waypoint(
                 ["destroy", self.session_id, branch_id],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -500,6 +630,28 @@ class WaypointAttachManager(ForkableEnvironmentManager[WaypointFork]):
             return False
         return True
 
+    def _core_diff_snapshots(
+        self,
+        from_snapshot_id: str,
+        to_snapshot_id: str,
+        directory: Optional[str],
+    ) -> Optional[SnapshotDiff]:
+        """`waypoint diff`: reads two checkpoints, needs no live fork."""
+        args = ["diff", self.session_id, from_snapshot_id, to_snapshot_id]
+        if directory is not None:
+            args += ["--dir", directory]
+        payload = self._waypoint_json(args)
+        if not isinstance(payload, dict):
+            return None
+        return self._parse_diff(payload, from_snapshot_id, to_snapshot_id)
+
+    def _core_blame(self, snapshot_id: str, path: str) -> Optional[PathBlame]:
+        """`waypoint blame`: reads the checkpoint and its ancestors, needs no live fork."""
+        payload = self._waypoint_json(["blame", self.session_id, snapshot_id, path])
+        if not isinstance(payload, dict):
+            return None
+        return self._parse_blame(payload, snapshot_id, path)
+
     def sync_snapshot_tree(self) -> int:
         """
         Hydrate the snapshot tree from the session's checkpoint DAG on disk.
@@ -512,7 +664,7 @@ class WaypointAttachManager(ForkableEnvironmentManager[WaypointFork]):
         untouched. Returns the number of nodes added.
         """
         try:
-            proc = _run_waypoint(
+            proc = self._waypoint(
                 ["list", self.session_id, "--json"],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -563,7 +715,7 @@ class WaypointAttachManager(ForkableEnvironmentManager[WaypointFork]):
     def _core_list_branches(self) -> Optional[List[WaypointFork]]:
         """Read Waypoint's live-fork registry from ``waypoint list --json``."""
         try:
-            proc = _run_waypoint(
+            proc = self._waypoint(
                 ["list", self.session_id, "--json"],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -604,6 +756,50 @@ class WaypointAttachManager(ForkableEnvironmentManager[WaypointFork]):
         return refreshed
 
     @staticmethod
+    def _parse_diff(payload: Dict[str, Any], from_snapshot_id: str, to_snapshot_id: str) -> SnapshotDiff:
+        """Map `waypoint diff` JSON onto :class:`SnapshotDiff`."""
+        filesystem = payload.get("filesystem") or {}
+        return SnapshotDiff(
+            from_snapshot_id=payload.get("from") or from_snapshot_id,
+            to_snapshot_id=payload.get("to") or to_snapshot_id,
+            directory=filesystem.get("target_dir", ""),
+            paths=[
+                PathChange(
+                    path=record["path"],
+                    change_type=record.get("change_type", ""),
+                    file_type=record.get("file_type", ""),
+                )
+                for record in filesystem.get("records") or []
+                if record.get("path")
+            ],
+            processes=[
+                ProcessChange(
+                    pid=int(record.get("pid") or 0),
+                    change_type=record.get("change_type", ""),
+                    process=dict(record.get("process") or {}),
+                    changes=list(record.get("changes") or []),
+                )
+                for record in payload.get("processes") or []
+            ],
+        )
+
+    @staticmethod
+    def _parse_blame(payload: Dict[str, Any], snapshot_id: str, path: str) -> PathBlame:
+        """Map `waypoint blame` JSON onto :class:`PathBlame`."""
+        return PathBlame(
+            path=payload.get("target_path") or path,
+            snapshot_id=payload.get("target_checkpoint_id") or snapshot_id,
+            revisions=[
+                PathRevision(
+                    snapshot_id=record.get("checkpoint_id", ""),
+                    change_type=record.get("change_type", ""),
+                    diff=list(record.get("line_by_line_diff") or []),
+                )
+                for record in payload.get("blamed_checkpoints") or []
+            ],
+        )
+
+    @staticmethod
     def _parse_fork_line(output: str, base_checkpoint: str) -> Optional[WaypointFork]:
         """Parse a `waypoint fork` line: `<id> pid=<p> socket=<s> duration=<d> [...]`."""
         lines = [ln for ln in output.strip().splitlines() if ln.strip()]
@@ -631,11 +827,19 @@ class WaypointAttachManager(ForkableEnvironmentManager[WaypointFork]):
 class WaypointBuildManager(WaypointAttachManager):
     """
     WaypointBuildManager is a specialized Waypoint EnvironmentManager that builds a new session.
+
+    It owns the session, so garbage collection cleans it up. ``cmd_prefix``,
+    ``sessions_dir`` and ``preserve_session`` are as on the attach manager and
+    apply to the build too.
     """
     def __init__(self,
                  dockerfile_dir: str = ".",
                  build: bool = True,
                  decider: Optional[Decider] = None,
+                 *,
+                 cmd_prefix: Optional[str] = None,
+                 sessions_dir: Optional[str] = None,
+                 preserve_session: Optional[bool] = None,
                  ):
         # Validate policy before `build` / `init` creates a session.
         self._validate_decider(decider)
@@ -654,6 +858,8 @@ class WaypointBuildManager(WaypointAttachManager):
             # no process to checkpoint or exec into.
             init_process = _run_waypoint(
                 ["init", target_dir, "--shell", "--quiet"],
+                cmd_prefix=cmd_prefix,
+                env_overrides=_sessions_dir_env(sessions_dir),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -668,6 +874,8 @@ class WaypointBuildManager(WaypointAttachManager):
         else:
             init_process = _run_waypoint(
                 ["build", target_dir, "--quiet"],
+                cmd_prefix=cmd_prefix,
+                env_overrides=_sessions_dir_env(sessions_dir),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -682,7 +890,14 @@ class WaypointBuildManager(WaypointAttachManager):
 
         logger.info(f"New session {sid} with work directory '{self._work_dir}' created.")
 
-        super().__init__(session_id=sid, decider=decider)
+        super().__init__(
+            session_id=sid,
+            decider=decider,
+            owns_session=True,
+            cmd_prefix=cmd_prefix,
+            sessions_dir=sessions_dir,
+            preserve_session=preserve_session,
+        )
 
         # Attach the new WaypointCalculator to this session's checkpoint store
         checkpoints_dir = os.path.abspath(os.path.join(self._work_dir, "..", "checkpoints"))
