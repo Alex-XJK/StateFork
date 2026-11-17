@@ -47,6 +47,7 @@ StateFork/
   ├── scripts/               # Testing and utility scripts
   │   ├── search_workflow_demo.py   # end-to-end fork workflow demo/test (Waypoint)
   │   ├── smolvm_smoke.py           # end-to-end fork workflow test (smolvm, no root)
+  │   ├── diff_blame_demo.py        # end-to-end diff/blame test, any backend (Waypoint implements them)
   │   ├── benchmark_smolvm_grid.py  # snapshot/fork/restore latency grid across substrates
   │   └── ...
   ├── tests/                 # Unit tests: python -m unittest discover -s tests
