@@ -33,6 +33,7 @@ They are:
 - `.cleanup()`: Clean up all containers and snapshots created by the controller instance.
 - `.exec_command(command)`: Execute a command in the managed environment. Commands are logged for virtual snapshot replay, and their elapsed time accumulates for decider policies.
 - `.copy_in(host_src, path)` / `.copy_out(path, host_dst)`: Copy a file or directory between the host and the environment (Waypoint `cp`). Relative host paths resolve against the caller's working directory. A copy is **not** a replayable command, so backends that support it should be driven with physical snapshots.
+- `.diff_snapshots(from_id, to_id, directory=None)` / `.blame(snapshot_id, path)`: Read-only queries on physical snapshots (Waypoint `diff` / `blame`). `diff_snapshots` returns a `SnapshotDiff` with the changed paths (`PathChange`) and processes (`ProcessChange`); `blame` returns a `PathBlame` listing the snapshots that changed `path` on the way to `snapshot_id` (`PathRevision`, with unified-diff lines). Both return `None` for an unknown or virtual snapshot, or when the backend does not support them. They lock no branch and need no live environment.
 
 `create_env_from_snapshot()` was removed from the common contract. Creating a new process or container is a backend
 implementation detail of `restore()`; creating an additional independently live environment is the separate `fork()`
@@ -99,7 +100,17 @@ so clients can depend on `ForkableEnvironmentManager` rather than detecting a co
   history** (parent links included) instead of starting from a blank tree.
 - Forkable managers currently accept physical snapshots only and reject non-`AlwaysTrueDecider` policies at construction.
 - A `WaypointAttachManager` shares the session with whoever created it: its `cleanup()` tears that session down for
-  everyone, so only the owner of a session should call it.
+  everyone, so only the owner of a session should call it. Garbage collection never does: only a manager that owns
+  its session (`WaypointBuildManager`, or `owns_session=True`) cleans up when it is collected.
+- `WaypointAttachManager(session_id, snapshot_on_attach=False)` attaches without the initial snapshot, for example to
+  a session whose forks have all stopped (kept with `preserve_session=True`). `fork()`, the named-branch verbs,
+  `diff_snapshots()`, `blame()` and `cleanup()` work; `snapshot()` and `exec_command()` fail until `restore()` makes a
+  branch current.
+- Per-manager settings, each overriding a process-wide variable when not `None`: `cmd_prefix`
+  (`WAYPOINT_CMD_PREFIX`), `sessions_dir` (`WAYPOINT_SESSIONS_DIR`) and `preserve_session`
+  (`WAYPOINT_PRESERVE_SESSION_ON_CLEANUP`, also a public attribute to set before `cleanup()`). The last two travel in
+  the environment, so a sudo prefix must keep it (`sudo -n -E`). Several managers in one process can then use
+  different settings without touching `os.environ`.
 - `scripts/search_workflow_demo.py` runs the whole sequence end to end (build → prepare → fork N → score → seal the
   winner → next generation → backtrack → export → cleanup) and asserts each of these contracts; it doubles as the
   integration test for the Waypoint backend and requires root plus Waypoint v0.7.0+.

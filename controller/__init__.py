@@ -1,4 +1,6 @@
-from .base_env_manager import EnvironmentManager
+from .base_env_manager import (
+    EnvironmentManager, PathBlame, PathChange, PathRevision, ProcessChange, SnapshotDiff,
+)
 from .forkable_env_manager import EnvironmentBranch, ForkableEnvironmentManager
 from .container_env_manager import ContainerAttachManager, ContainerBuildManager
 from .criu_env_manager import CRIUAttachManager, CRIUBuildManager
@@ -91,13 +93,21 @@ def create_env_manager(method: EnvType, **kwargs) -> EnvironmentManager:
         return WaypointBuildManager(
             dockerfile_dir=kwargs.get("dockerfile_dir"),
             build=kwargs.get("build", True),
-            decider=kwargs.get("decider")
+            decider=kwargs.get("decider"),
+            cmd_prefix=kwargs.get("cmd_prefix"),
+            sessions_dir=kwargs.get("sessions_dir"),
+            preserve_session=kwargs.get("preserve_session"),
         )
     elif method in ("waypoint_attach", "ckpt_attach"):
         return WaypointAttachManager(
             session_id=kwargs["session_id"],
             target_pid=kwargs.get("target_pid"),  # obsolete in the fork model; ignored
-            decider=kwargs.get("decider")
+            decider=kwargs.get("decider"),
+            snapshot_on_attach=kwargs.get("snapshot_on_attach", True),
+            owns_session=kwargs.get("owns_session", False),
+            cmd_prefix=kwargs.get("cmd_prefix"),
+            sessions_dir=kwargs.get("sessions_dir"),
+            preserve_session=kwargs.get("preserve_session"),
         )
     elif method == "gvisor_build":
         return GvisorBuildManager(
