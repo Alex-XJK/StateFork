@@ -50,11 +50,19 @@ class BranchState:
 
 @dataclass
 class PathChange:
-    """One path that differs between two snapshots."""
+    """One path that differs between two snapshots.
+
+    ``change_type`` "metadata" means the content is the same and only the mode
+    differs. ``file_type`` may be "directory". When the path's type changed,
+    ``change_type`` and ``file_type`` are both "modified", and
+    ``from_file_type`` and ``to_file_type`` hold the two types.
+    """
 
     path: str
-    change_type: str  # "added", "deleted" or "modified"
+    change_type: str  # "added", "deleted", "modified" or "metadata"
     file_type: str = "regular"
+    from_file_type: str = ""
+    to_file_type: str = ""
 
 
 @dataclass
@@ -62,7 +70,7 @@ class ProcessChange:
     """One process that differs between two snapshots.
 
     ``process`` describes it (e.g. ``ppid``, ``pgid``, ``comm``) and
-    ``changes`` lists its changed fields as ``{"field", "previous", "new"}``.
+    ``changes`` lists its changed fields as ``{"field", "from", "to"}``.
     """
 
     pid: int
@@ -73,21 +81,31 @@ class ProcessChange:
 
 @dataclass
 class SnapshotDiff:
-    """What changed from one snapshot to another, under ``directory``."""
+    """What changed from one snapshot to another, under ``directory``.
+
+    ``shell`` lists what changed in the environment's shell (working
+    directory, umask, terminal) as ``{"kind", "from", "to"}``, with a
+    ``"name"`` for terminal settings.
+    """
 
     from_snapshot_id: str
     to_snapshot_id: str
     directory: str
     paths: List[PathChange] = field(default_factory=list)
     processes: List[ProcessChange] = field(default_factory=list)
+    shell: List[Dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
 class PathRevision:
-    """A snapshot that changed a path, with the change as unified-diff lines."""
+    """A snapshot that changed a path, with the change as unified-diff lines.
+
+    ``change_type`` "metadata" means the snapshot changed the path without
+    changing its content (e.g. chmod or touch).
+    """
 
     snapshot_id: str
-    change_type: str  # "added", "deleted" or "modified"
+    change_type: str  # "added", "deleted", "modified" or "metadata"
     diff: List[str] = field(default_factory=list)
 
 

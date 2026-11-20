@@ -22,12 +22,20 @@ DIFF = {
     "filesystem": {"target_dir": "/app", "records": [
         {"path": "/app/a.py", "change_type": "modified", "file_type": "regular"},
         {"path": "/app/new", "change_type": "added", "file_type": "symlink"},
+        {"path": "/app/out", "change_type": "added", "file_type": "directory"},
+        {"path": "/app/run.sh", "change_type": "metadata", "file_type": "regular"},
+        {"path": "/app/cfg", "change_type": "modified", "file_type": "modified",
+         "from_file_type": "regular", "to_file_type": "symlink"},
     ]},
     "processes": [
         {"pid": 12, "change_type": "modified", "process": {"pid": 12, "ppid": 1, "comm": "srv"},
-         "changes": [{"field": "comm", "previous": "a", "new": "srv"}]},
+         "changes": [{"field": "comm", "from": "a", "to": "srv"}]},
         {"pid": 13, "change_type": "deleted"},
     ],
+    "shell": {"records": [
+        {"kind": "cwd", "from": "/app", "to": "/tmp"},
+        {"kind": "tty", "name": "echo", "from": False, "to": True},
+    ]},
 }
 BLAME = {
     "target_path": "/app/a.py",
@@ -262,9 +270,15 @@ class SnapshotQueryTests(WaypointTestCase):
         self.assertIsInstance(diff, SnapshotDiff)
         self.assertEqual((diff.from_snapshot_id, diff.to_snapshot_id, diff.directory), ("c1", "c2", "/app"))
         self.assertEqual([(p.path, p.change_type, p.file_type) for p in diff.paths],
-                         [("/app/a.py", "modified", "regular"), ("/app/new", "added", "symlink")])
+                         [("/app/a.py", "modified", "regular"), ("/app/new", "added", "symlink"),
+                          ("/app/out", "added", "directory"), ("/app/run.sh", "metadata", "regular"),
+                          ("/app/cfg", "modified", "modified")])
+        self.assertEqual([(p.from_file_type, p.to_file_type) for p in diff.paths],
+                         [("", ""), ("", ""), ("", ""), ("", ""), ("regular", "symlink")])
         self.assertEqual([(p.pid, p.change_type) for p in diff.processes], [(12, "modified"), (13, "deleted")])
         self.assertEqual(diff.processes[0].process["comm"], "srv")
+        self.assertEqual(diff.processes[0].changes, [{"field": "comm", "from": "a", "to": "srv"}])
+        self.assertEqual(diff.shell, DIFF["shell"]["records"])
         self.assertEqual(diff.processes[1].changes, [])
         self.assertEqual([e.operation for e in manager.stats.log], ["diff"])
 
@@ -291,7 +305,7 @@ class SnapshotQueryTests(WaypointTestCase):
     def test_empty_records_are_empty_lists(self):
         payload = {"from": "c1", "to": "c2", "filesystem": {"target_dir": "/", "records": None}, "processes": None}
         diff = WaypointAttachManager._parse_diff(payload, "c1", "c2")
-        self.assertEqual((diff.paths, diff.processes), ([], []))
+        self.assertEqual((diff.paths, diff.processes, diff.shell), ([], [], []))
         blame = WaypointAttachManager._parse_blame({"blamed_checkpoints": None}, "c2", "/x")
         self.assertEqual((blame.path, blame.snapshot_id, blame.revisions), ("/x", "c2", []))
 

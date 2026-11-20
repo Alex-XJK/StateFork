@@ -768,6 +768,8 @@ class WaypointAttachManager(ForkableEnvironmentManager[WaypointFork]):
                     path=record["path"],
                     change_type=record.get("change_type", ""),
                     file_type=record.get("file_type", ""),
+                    from_file_type=record.get("from_file_type", ""),
+                    to_file_type=record.get("to_file_type", ""),
                 )
                 for record in filesystem.get("records") or []
                 if record.get("path")
@@ -781,6 +783,7 @@ class WaypointAttachManager(ForkableEnvironmentManager[WaypointFork]):
                 )
                 for record in payload.get("processes") or []
             ],
+            shell=list((payload.get("shell") or {}).get("records") or []),
         )
 
     @staticmethod
