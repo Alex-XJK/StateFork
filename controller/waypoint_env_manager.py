@@ -86,6 +86,21 @@ def _run_waypoint(
     )
 
 
+def _normalize_cmd_prefix(
+    cmd_prefix=None,
+    command_prefix=None,
+) -> Optional[str]:
+    val = cmd_prefix if cmd_prefix is not None else command_prefix
+    if cmd_prefix is not None and command_prefix is not None:
+        a = cmd_prefix if isinstance(cmd_prefix, str) else shlex.join(cmd_prefix)
+        b = command_prefix if isinstance(command_prefix, str) else shlex.join(command_prefix)
+        if a != b:
+            raise ValueError("Conflicting cmd_prefix and command_prefix")
+    if val is None or isinstance(val, str):
+        return val
+    return shlex.join(list(val))
+
+
 def _sessions_dir_env(sessions_dir: Optional[str]) -> Optional[Dict[str, str]]:
     return {"WAYPOINT_SESSIONS_DIR": sessions_dir} if sessions_dir is not None else None
 
@@ -319,9 +334,11 @@ class WaypointAttachManager(ForkableEnvironmentManager[WaypointFork]):
                  snapshot_on_attach: bool = True,
                  owns_session: bool = False,
                  cmd_prefix: Optional[str] = None,
+                 command_prefix=None,
                  sessions_dir: Optional[str] = None,
                  preserve_session: Optional[bool] = None,
                  ):
+        cmd_prefix = _normalize_cmd_prefix(cmd_prefix, command_prefix)
         super().__init__(backend_name="Waypoint", decider=decider)
         self.session_id = session_id
         self._cleanup_on_del = owns_session
@@ -881,9 +898,11 @@ class WaypointBuildManager(WaypointAttachManager):
                  decider: Optional[Decider] = None,
                  *,
                  cmd_prefix: Optional[str] = None,
+                 command_prefix=None,
                  sessions_dir: Optional[str] = None,
                  preserve_session: Optional[bool] = None,
                  ):
+        cmd_prefix = _normalize_cmd_prefix(cmd_prefix, command_prefix)
         # Validate policy before `build` / `init` creates a session.
         self._validate_decider(decider)
         # Probe before creating anything so an incompatible binary cannot
