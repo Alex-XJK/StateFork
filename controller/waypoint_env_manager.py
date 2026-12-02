@@ -76,6 +76,9 @@ def _run_waypoint(
     raw_prefix = cmd_prefix if cmd_prefix is not None else os.environ.get("WAYPOINT_CMD_PREFIX", "")
     if env_overrides:
         kwargs["env"] = {**(kwargs.get("env") or os.environ), **env_overrides}
+    if kwargs.get("text"):
+        kwargs.setdefault("encoding", "utf-8")
+        kwargs.setdefault("errors", "replace")
     return subprocess.run(
         [*shlex.split(raw_prefix), WAYPOINT_BIN, *args],
         cwd=STATEFORK_ROOT,
@@ -562,7 +565,12 @@ class WaypointAttachManager(ForkableEnvironmentManager[WaypointFork]):
             return proc.returncode, proc.stdout, proc.stderr
         except subprocess.TimeoutExpired as e:
             out = e.stdout or ""
-            err = (e.stderr or "") + f"\n[timeout after {timeout}s]"
+            err = e.stderr or ""
+            if isinstance(out, bytes):
+                out = out.decode("utf-8", errors="replace")
+            if isinstance(err, bytes):
+                err = err.decode("utf-8", errors="replace")
+            err += f"\n[timeout after {timeout}s]"
             logger.error(f"Waypoint exec timeout: {e}")
             return -2, out, err  # -2 = TIMEOUT; -1 = backend failure
         except Exception as e:
@@ -651,6 +659,38 @@ class WaypointAttachManager(ForkableEnvironmentManager[WaypointFork]):
         if not isinstance(payload, dict):
             return None
         return self._parse_blame(payload, snapshot_id, path)
+
+    def blame_many(
+        self,
+        snapshot_id: str,
+        paths: list[str] | tuple[str, ...],
+        *,
+        lines: bool = False,
+    ) -> Optional[list[dict]]:
+        """Batch `waypoint blame [--lines] --paths-from` in ONE subprocess call."""
+        if not paths:
+            return []
+        if not self._check_queryable(snapshot_id):
+            return None
+        import tempfile
+        start = time.time()
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".paths") as f:
+            f.write("\n".join(paths) + "\n")
+            f.flush()
+            os.chmod(f.name, 0o644)
+            args = ["blame", self.session_id, snapshot_id]
+            if lines:
+                args.append("--lines")
+            args.extend(["--paths-from", f.name])
+            payload = self._waypoint_json(args)
+        if payload is None:
+            return None
+        self._stats.add_entry("blame_many", snapshot_id, time.time() - start, branch_id="-")
+        if isinstance(payload, dict):
+            return [payload]
+        if isinstance(payload, list):
+            return payload
+        return None
 
     def sync_snapshot_tree(self) -> int:
         """
