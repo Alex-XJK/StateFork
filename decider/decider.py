@@ -1,4 +1,5 @@
 import random
+from typing import Optional
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 
@@ -71,9 +72,10 @@ class ThresholdDecider(Decider):
 class CostAwareDecider(Decider):
     """Physical when re-running the commands would cost more than a checkpoint.
 
-    The checkpoint cost is measured: an exponential moving average of the wall
-    time of physical snapshots on this manager (``initial_cost`` until the
-    first one is observed). A snapshot is physical once the command time since
+    The checkpoint cost is measured: the mean wall time of the physical
+    snapshots on this manager so far (``initial_cost`` until the first one is
+    observed), or an exponential moving average with weight ``alpha`` when
+    ``alpha`` is given. A snapshot is physical once the command time since
     the last physical snapshot reaches ``ratio`` times that cost. With
     ``promote`` a virtual snapshot whose replay took at least the same amount
     is turned into a physical one right after a restore replays it, so later
@@ -81,12 +83,12 @@ class CostAwareDecider(Decider):
     """
 
     def __init__(self, ratio: float = 1.0, initial_cost: float = 0.5,
-                 alpha: float = 0.3, promote: bool = True):
+                 alpha: Optional[float] = None, promote: bool = True):
         self.ratio = ratio
         self.cost = initial_cost
         self.alpha = alpha
         self.promote = promote
-        self._observed = False
+        self._observed = 0
 
     @property
     def threshold(self) -> float:
@@ -96,8 +98,11 @@ class CostAwareDecider(Decider):
         return context.cumulative_exec_time >= self.threshold
 
     def observe_physical_snapshot(self, elapsed: float) -> None:
-        if not self._observed:
-            self.cost, self._observed = elapsed, True
+        self._observed += 1
+        if self._observed == 1:
+            self.cost = elapsed  # the first measurement replaces the guess
+        elif self.alpha is None:
+            self.cost += (elapsed - self.cost) / self._observed  # running mean
         else:
             self.cost = (1 - self.alpha) * self.cost + self.alpha * elapsed
 

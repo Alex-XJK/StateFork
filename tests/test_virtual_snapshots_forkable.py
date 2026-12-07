@@ -94,6 +94,12 @@ class CostAwareDeciderTest(unittest.TestCase):
         self.assertFalse(d.should_promote(DecisionContext(0.29)))
         self.assertFalse(CostAwareDecider(promote=False).should_promote(DecisionContext(9)))
 
+    def test_default_cost_is_the_mean_of_measured_snapshots(self) -> None:
+        d = CostAwareDecider(initial_cost=9.0)
+        for elapsed in (0.2, 0.4, 0.6):
+            d.observe_physical_snapshot(elapsed)
+        self.assertAlmostEqual(d.threshold, 0.4)
+
     def test_manager_reports_physical_snapshot_cost(self) -> None:
         d = CostAwareDecider(initial_cost=100.0)
         m = VirtualMemoryManager(decider=d)
