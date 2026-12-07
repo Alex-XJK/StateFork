@@ -315,8 +315,18 @@ class EnvironmentManager(ABC):
                 cumulative_exec_time = state.cumulative_exec_time
                 replay_commands = list(state.command_log)
 
-            context = DecisionContext(cumulative_exec_time=cumulative_exec_time)
-            take_physical = force_physical or self.decider.decide(context)
+            take_physical = force_physical
+            if not take_physical:
+                memory = (
+                    self._resident_memory_mb(branch_id)
+                    if self.decider.uses_resident_memory
+                    else None
+                )
+                context = DecisionContext(
+                    cumulative_exec_time=cumulative_exec_time,
+                    resident_memory_mb=memory,
+                )
+                take_physical = self.decider.decide(context)
 
             if take_physical:
                 snapshot_id, elapsed = self._core_snapshot(branch_id)
@@ -366,6 +376,14 @@ class EnvironmentManager(ABC):
 
     def _after_snapshot(self, branch_id: str, snapshot_id: str) -> None:
         """Optional post-bookkeeping hook for capability subclasses."""
+
+    def _resident_memory_mb(self, branch_id: str) -> Optional[float]:
+        """Backend hook: resident memory (MB) of the branch's process tree.
+
+        Only read for a decider with ``uses_resident_memory``. Return None when
+        the backend cannot measure it (the default).
+        """
+        return None
 
     @abstractmethod
     def _core_snapshot(self, branch_id: str) -> tuple[Optional[str], float]:

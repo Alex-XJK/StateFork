@@ -149,6 +149,25 @@ def _assert_supports_forking() -> None:
     _forking_supported = True
 
 
+def _tree_rss_mb(pid: int) -> Optional[float]:
+    """VmRSS summed over ``pid`` and all its descendants, in MB (None if gone)."""
+    total_kb, found, stack = 0, False, [pid]
+    while stack:
+        p = stack.pop()
+        try:
+            with open(f"/proc/{p}/status") as f:
+                for line in f:
+                    if line.startswith("VmRSS:"):
+                        total_kb += int(line.split()[1])
+                        found = True
+                        break
+            with open(f"/proc/{p}/task/{p}/children") as f:
+                stack.extend(int(c) for c in f.read().split())
+        except (FileNotFoundError, ProcessLookupError, PermissionError, ValueError):
+            continue
+    return total_kb / 1024.0 if found else None
+
+
 def _cpe_detail(e: subprocess.CalledProcessError) -> str:
     """Waypoint prints its error cause to stdout/stderr; surface it in logs."""
     detail = ((e.stderr or "") + (e.stdout or "")).strip()
@@ -462,6 +481,15 @@ class WaypointAttachManager(ForkableEnvironmentManager[WaypointFork]):
             # PID/socket, so refresh the live branch registry.
             self.list_branches()
         return snapshot_id, elapsed
+
+    def _resident_memory_mb(self, branch_id: str) -> Optional[float]:
+        """Sum of VmRSS over the fork's process tree, read from the host's /proc."""
+        with self._state_lock:
+            branch = self._live_branches.get(branch_id)
+        pid = branch.pid if branch is not None else 0
+        if pid <= 0:
+            return None
+        return _tree_rss_mb(pid)
 
     def _core_promote_snapshot(self, branch_id: str, snapshot_id: str) -> bool:
         # The checkpoint takes the virtual node's id, so the controller id and

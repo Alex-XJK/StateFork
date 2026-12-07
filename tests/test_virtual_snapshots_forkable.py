@@ -7,7 +7,7 @@ from typing import Optional
 
 from test_forkable_env_manager import MemoryForkableManager
 
-from decider import AlwaysFalseDecider, CostAwareDecider, DecisionContext
+from decider import AlwaysFalseDecider, CostAwareDecider, DecisionContext, SmartCheckpointDecider
 
 
 class VirtualMemoryManager(MemoryForkableManager):
@@ -114,6 +114,40 @@ class CostAwareDeciderTest(unittest.TestCase):
         state = m._get_branch_state()
         self.assertGreaterEqual(state.cumulative_exec_time, 0.0)
         self.assertEqual(state.command_log, [])
+
+
+class MemoryReportingManager(VirtualMemoryManager):
+    def __init__(self, decider=None, memory_mb=None) -> None:
+        super().__init__(decider=decider)
+        self.memory_mb = memory_mb
+        self.memory_reads = 0
+
+    def _resident_memory_mb(self, branch_id: str):
+        self.memory_reads += 1
+        return self.memory_mb
+
+
+class SmartCheckpointDeciderTest(unittest.TestCase):
+    def test_rule_compares_predicted_cost_with_replay_time(self) -> None:
+        d = SmartCheckpointDecider(alpha=0.001, beta=0.1)  # 100 MB -> 0.2 s
+        self.assertFalse(d.decide(DecisionContext(0.19, resident_memory_mb=100)))
+        self.assertTrue(d.decide(DecisionContext(0.2, resident_memory_mb=100)))
+        self.assertTrue(d.decide(DecisionContext(0.0, resident_memory_mb=None)))
+
+    def test_manager_passes_memory_only_when_the_decider_asks(self) -> None:
+        m = MemoryReportingManager(decider=SmartCheckpointDecider(0.001, 0.1), memory_mb=100)
+        v = m.snapshot()  # no commands yet: replay 0 s < 0.2 s
+        self.assertTrue(m.snapshot_graph[v].is_virtual)
+        self.assertEqual(m.memory_reads, 1)
+
+        other = MemoryReportingManager(decider=AlwaysFalseDecider(), memory_mb=100)
+        other.snapshot()
+        self.assertEqual(other.memory_reads, 0)
+
+    def test_no_memory_reading_means_physical(self) -> None:
+        m = MemoryReportingManager(decider=SmartCheckpointDecider(0.001, 0.1), memory_mb=None)
+        s = m.snapshot()
+        self.assertFalse(m.snapshot_graph[s].is_virtual)
 
 
 if __name__ == "__main__":

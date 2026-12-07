@@ -5,5 +5,6 @@ from .decider import (
     AlwaysFalseDecider,
     ThresholdDecider,
     CostAwareDecider,
+    SmartCheckpointDecider,
     DecisionContext,
 )
