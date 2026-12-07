@@ -307,6 +307,9 @@ class WaypointAttachManager(ForkableEnvironmentManager[WaypointFork]):
     _cmd_prefix: Optional[str] = None
     _sessions_dir: Optional[str] = None
     preserve_session: Optional[bool] = None
+    # Smart Decider: virtual snapshots work for linear use (tested with
+    # AlwaysFalse/Threshold deciders); fork() still needs a physical snapshot.
+    supports_virtual_snapshots = True
 
     def __init__(self,
                  session_id: str,
@@ -427,9 +430,10 @@ class WaypointAttachManager(ForkableEnvironmentManager[WaypointFork]):
         branch_id: str,
         *,
         park: bool,
+        snapshot_id: Optional[str] = None,
     ) -> tuple[Optional[str], float]:
         """Issue the one-command Waypoint snapshot primitive."""
-        snapshot_id = str(uuid.uuid4())[:8]
+        snapshot_id = snapshot_id or str(uuid.uuid4())[:8]
         args = ["snapshot", self.session_id, branch_id, snapshot_id]
         if park:
             args.append("--park")
@@ -458,6 +462,15 @@ class WaypointAttachManager(ForkableEnvironmentManager[WaypointFork]):
             # PID/socket, so refresh the live branch registry.
             self.list_branches()
         return snapshot_id, elapsed
+
+    def _core_promote_snapshot(self, branch_id: str, snapshot_id: str) -> bool:
+        # The checkpoint takes the virtual node's id, so the controller id and
+        # the Waypoint checkpoint id stay the same.
+        sid, _ = self._snapshot_waypoint(branch_id, park=False, snapshot_id=snapshot_id)
+        if sid is None:
+            return False
+        self.list_branches()
+        return True
 
     def _core_park_branch(self, branch_id: str) -> tuple[Optional[str], float]:
         return self._snapshot_waypoint(branch_id, park=True)

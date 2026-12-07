@@ -112,7 +112,7 @@ When `snapshot()` is called, StateFork can create either a **physical** or **vir
 - **Physical snapshot** — invokes the backend’s full checkpoint path (e.g., container commit, CRIU dump, or Waypoint capture). Restore reloads that state in one step.
 - **Virtual snapshot** — records only the commands executed since the last snapshot, without calling the backend checkpoint. Restore walks up to the nearest physical ancestor, restores it, then replays the stored commands in order.
 
-This lets callers trade capture cost and storage against restore-time replay. The choice is made by a **`Decider`** strategy passed into a sequential `EnvironmentManager` (default: always physical). Built-in policies live in `decider/`; the interactive shell selects them with `--decider`. The initial `ForkableEnvironmentManager` capability requires `AlwaysTrueDecider` while concurrent virtual-snapshot policy remains undefined.
+This lets callers trade capture cost and storage against restore-time replay. The choice is made by a **`Decider`** strategy passed into a sequential `EnvironmentManager` (default: always physical). Built-in policies live in `decider/`; the interactive shell selects them with `--decider`. `CostAwareDecider` sets the threshold from the measured checkpoint cost. On Waypoint, deciders work for linear use (one live branch at a time, moved with `restore()`); other forkable backends still require `AlwaysTrueDecider`, and `fork()` always needs a physical snapshot.
 
 See `controller/README.md` for snapshot/restore behavior and all built-in deciders.
 

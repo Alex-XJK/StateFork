@@ -50,7 +50,7 @@ capability.
 
 The snapshot tree (`snapshot_graph`) tracks parent/child links and whether each node is virtual. Virtual nodes appear in `print_snapshot_tree()` like any other branch point; only restore behavior differs.
 
-**Decider types** (`decider/`): `AlwaysTrueDecider` (default, always physical), `AlwaysFalseDecider` (always virtual), `RandomDecider`, and `ThresholdDecider` (physical when cumulative exec time since the last physical snapshot exceeds a threshold). Sequential managers accept these strategies. The first `ForkableEnvironmentManager` implementation intentionally requires `AlwaysTrueDecider`; concurrent virtual-snapshot policy is deferred.
+**Decider types** (`decider/`): `AlwaysTrueDecider` (default, always physical), `AlwaysFalseDecider` (always virtual), `RandomDecider`, and `ThresholdDecider` (physical when cumulative exec time since the last physical snapshot exceeds a threshold). `CostAwareDecider` sets that threshold from the measured cost of this manager's physical snapshots, and promotes a virtual snapshot to a physical one after a restore replays it for at least that long. Sequential managers accept these strategies. A `ForkableEnvironmentManager` accepts them only when it sets `supports_virtual_snapshots` (Waypoint does), and only for linear use: one live branch advancing at a time and moved with `restore()`. `fork()` still needs a physical snapshot; concurrent virtual-snapshot policy is deferred.
 
 **Command tracking:** Between snapshots, `exec_command()` appends each command to `_command_log` and adds wall-clock time to `_cumulative_exec_time`. After a **physical** snapshot, cumulative exec time is reset to zero. After a **virtual** snapshot, cumulative time is retained (it still contributes to replay cost on restore). The command log is cleared after every snapshot so each virtual node stores only the commands since its parent.
 
@@ -98,7 +98,7 @@ so clients can depend on `ForkableEnvironmentManager` rather than detecting a co
 - Waypoint's `.sync_snapshot_tree()` hydrates the snapshot tree from the session's checkpoint DAG on disk. It runs
   automatically when a manager attaches, so **`waypoint_attach` to an existing session inherits its full
   history** (parent links included) instead of starting from a blank tree.
-- Forkable managers currently accept physical snapshots only and reject non-`AlwaysTrueDecider` policies at construction.
+- Forkable managers reject non-`AlwaysTrueDecider` policies at construction unless they set `supports_virtual_snapshots` (Waypoint does, for linear use); `fork()` always needs a physical snapshot.
 - A `WaypointAttachManager` shares the session with whoever created it: its `cleanup()` tears that session down for
   everyone, so only the owner of a session should call it. Garbage collection never does: only a manager that owns
   its session (`WaypointBuildManager`, or `owns_session=True`) cleans up when it is collected.

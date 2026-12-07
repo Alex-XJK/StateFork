@@ -4,5 +4,6 @@ from .decider import (
     AlwaysTrueDecider,
     AlwaysFalseDecider,
     ThresholdDecider,
+    CostAwareDecider,
     DecisionContext,
 )

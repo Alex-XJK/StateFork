@@ -330,6 +330,7 @@ class EnvironmentManager(ABC):
                     elapsed,
                     branch_id=branch_id,
                 )
+                self.decider.observe_physical_snapshot(elapsed)
                 logger.info(
                     "Snapshot created on branch %s: %s in %.4fs",
                     branch_id,
@@ -439,12 +440,29 @@ class EnvironmentManager(ABC):
                 branch_id=active_branch_id,
             )
 
+            # Position (and activate) the restored branch at its physical base
+            # before replay: a forkable backend materializes it inactive.
+            self._set_branch_position(active_branch_id, physical_ancestor.snapshot_id)
             for command in replay_commands:
                 rc, _, stderr = self.exec_command(command)
                 if rc != 0:
                     logger.error("Replay failed: %s\n%s", command, stderr)
 
+            # The replay's exec time: what reaching this snapshot costs beyond
+            # its physical ancestor.
+            replay_time = self._get_branch_state(active_branch_id).cumulative_exec_time
+            promoted = False
+            if node.is_virtual and self.decider.should_promote(
+                DecisionContext(cumulative_exec_time=replay_time)
+            ):
+                promoted = self._promote_snapshot(active_branch_id, snapshot_id)
+
             self._set_branch_position(active_branch_id, snapshot_id)
+            if node.is_virtual and not promoted:
+                # Still virtual: the next snapshot's replay chain includes this
+                # one's, so the decider keeps counting from the replay time.
+                with self._state_lock:
+                    self._get_branch_state(active_branch_id).cumulative_exec_time = replay_time
             logger.info(
                 "Restored snapshot %s on branch %s in %.4fs",
                 snapshot_id,
@@ -452,6 +470,37 @@ class EnvironmentManager(ABC):
                 elapsed,
             )
             return True
+
+    def _promote_snapshot(self, branch_id: str, snapshot_id: str) -> bool:
+        """Turn virtual ``snapshot_id`` into a physical one.
+
+        ``branch_id`` must be live at exactly the state of ``snapshot_id``
+        (a restore has just replayed it). The node keeps its id, parent and
+        children; later restores of it, and of its virtual descendants, start
+        from it instead of replaying from an older physical ancestor.
+        """
+        start = time.time()
+        if not self._core_promote_snapshot(branch_id, snapshot_id):
+            return False
+        elapsed = time.time() - start
+        with self._state_lock:
+            node = self.snapshot_graph[snapshot_id]
+            node.is_virtual = False
+            node.replay_commands = []
+        self._stats.add_entry("promote", snapshot_id, elapsed, branch_id=branch_id)
+        self.decider.observe_physical_snapshot(elapsed)
+        self._after_snapshot(branch_id, snapshot_id)
+        logger.info("Promoted virtual snapshot %s to physical in %.4fs", snapshot_id, elapsed)
+        return True
+
+    def _core_promote_snapshot(self, branch_id: str, snapshot_id: str) -> bool:
+        """Backend hook: physically snapshot ``branch_id`` under ``snapshot_id``.
+
+        Register the resource with :meth:`_register_snapshot_resource` and
+        return True; return False when unsupported (the default), and the
+        snapshot simply stays virtual.
+        """
+        return False
 
     @abstractmethod
     def _core_restore(
@@ -589,7 +638,8 @@ class EnvironmentManager(ABC):
         Note: a copy mutates the environment's filesystem *outside* the command
         log, so it cannot be reproduced by virtual-snapshot replay. Backends
         that support copying should therefore be driven with physical snapshots
-        (``ForkableEnvironmentManager`` already requires ``AlwaysTrueDecider``).
+        (``ForkableEnvironmentManager`` requires ``AlwaysTrueDecider`` unless the
+        backend sets ``supports_virtual_snapshots``).
         """
         with self._current_branch_lock:
             return self._copy_branch(

@@ -52,9 +52,16 @@ class ForkableEnvironmentManager(EnvironmentManager, Generic[BranchT]):
         self._live_branches: dict[str, BranchT] = {}
         self._branch_registry_lock = threading.RLock()
 
-    @staticmethod
-    def _validate_decider(decider: Optional[Decider]) -> None:
+    # Whether a non-physical Decider may be used. Virtual snapshots are only
+    # defined for linear use: one live branch advancing at a time, restored
+    # with restore(). fork() still requires a physical snapshot.
+    supports_virtual_snapshots: bool = False
+
+    @classmethod
+    def _validate_decider(cls, decider: Optional[Decider]) -> None:
         """Validate before a build manager creates any backend resources."""
+        if cls.supports_virtual_snapshots:
+            return
         if decider is not None and not isinstance(decider, AlwaysTrueDecider):
             raise ValueError(
                 "Forkable environment managers currently require "
