@@ -168,6 +168,112 @@ def _tree_rss_mb(pid: int) -> Optional[float]:
     return total_kb / 1024.0 if found else None
 
 
+# PAGEMAP_SCAN (Linux 6.7), as in Waypoint's pkg/waypoint/pagemap.go:
+# _IOWR('f', 16, struct pm_scan_arg) and its PAGE_IS_* categories.
+_PAGEMAP_SCAN = 0xC0606610
+_PAGE_IS_FILE, _PAGE_IS_PRESENT, _PAGE_IS_SWAPPED = 1 << 2, 1 << 3, 1 << 4
+_PAGE_IS_PFNZERO, _PAGE_IS_SOFT_DIRTY = 1 << 5, 1 << 7
+_SCAN_REGIONS = 256  # Linux 6.8 reports some regions twice when asked for more than 512
+
+
+def _tree_pids(pid: int) -> List[int]:
+    """``pid`` and its descendants, from the children files of their threads."""
+    pids, seen = [pid], {pid}
+    i = 0
+    while i < len(pids):
+        try:
+            tasks = os.listdir(f"/proc/{pids[i]}/task")
+        except OSError:
+            tasks = []
+        for t in tasks:
+            try:
+                with open(f"/proc/{pids[i]}/task/{t}/children") as f:
+                    kids = [int(c) for c in f.read().split()]
+            except (OSError, ValueError):
+                continue
+            for c in kids:
+                if c not in seen:
+                    seen.add(c)
+                    pids.append(c)
+        i += 1
+    return pids
+
+
+def _scan_dirty_pages(pid: int) -> Optional[tuple[int, int]]:
+    """(anonymous resident pages, soft-dirty ones of them) of one process."""
+    import ctypes
+
+    class _Arg(ctypes.Structure):
+        _fields_ = [(n, ctypes.c_uint64) for n in (
+            "size", "flags", "start", "end", "walk_end", "vec", "vec_len", "max_pages",
+            "category_inverted", "category_mask", "category_anyof_mask", "return_mask")]
+
+    class _Region(ctypes.Structure):
+        _fields_ = [("start", ctypes.c_uint64), ("end", ctypes.c_uint64),
+                    ("categories", ctypes.c_uint64)]
+
+    lo = hi = None
+    try:
+        with open(f"/proc/{pid}/maps") as f:
+            for line in f:
+                if line.rstrip().endswith("[vsyscall]"):
+                    continue
+                a, b = (int(x, 16) for x in line.split(None, 1)[0].split("-"))
+                lo = a if lo is None else lo
+                hi = b if hi is None else max(hi, b)
+        if lo is None:
+            return 0, 0
+        fd = os.open(f"/proc/{pid}/pagemap", os.O_RDONLY)
+    except (OSError, ValueError):
+        return None
+    libc = ctypes.CDLL(None, use_errno=True)
+    vec = (_Region * _SCAN_REGIONS)()
+    arg = _Arg(size=ctypes.sizeof(_Arg), start=lo, end=hi, vec=ctypes.addressof(vec),
+               vec_len=_SCAN_REGIONS,
+               category_inverted=_PAGE_IS_FILE | _PAGE_IS_PFNZERO,
+               category_mask=_PAGE_IS_FILE | _PAGE_IS_PFNZERO,
+               category_anyof_mask=_PAGE_IS_PRESENT | _PAGE_IS_SWAPPED,
+               return_mask=_PAGE_IS_SOFT_DIRTY)
+    page = os.sysconf("SC_PAGE_SIZE")
+    resident = dirty = 0
+    counted = lo
+    try:
+        while arg.start < hi:
+            n = libc.ioctl(fd, ctypes.c_ulong(_PAGEMAP_SCAN), ctypes.byref(arg))
+            if n < 0:
+                return None
+            for r in vec[:n]:
+                start = max(r.start, counted)
+                if r.end <= start:
+                    continue
+                pages = (r.end - start) // page
+                resident += pages
+                if r.categories & _PAGE_IS_SOFT_DIRTY:
+                    dirty += pages
+                counted = r.end
+            if arg.walk_end <= arg.start:
+                break
+            arg.start = arg.walk_end
+    finally:
+        os.close(fd)
+    return resident, dirty
+
+
+def _tree_dirty_mb(pid: int) -> Optional[float]:
+    """Soft-dirty anonymous memory of ``pid``'s process tree, in MB: what the
+    tree wrote since its last restore or dump (None if unreadable)."""
+    total, found = 0, False
+    for p in _tree_pids(pid):
+        r = _scan_dirty_pages(p)
+        if r is None:
+            if p == pid:
+                return None
+            continue
+        total += r[1]
+        found = True
+    return total * os.sysconf("SC_PAGE_SIZE") / (1024.0 * 1024.0) if found else None
+
+
 def _cpe_detail(e: subprocess.CalledProcessError) -> str:
     """Waypoint prints its error cause to stdout/stderr; surface it in logs."""
     detail = ((e.stderr or "") + (e.stdout or "")).strip()
@@ -490,6 +596,15 @@ class WaypointAttachManager(ForkableEnvironmentManager[WaypointFork]):
         if pid <= 0:
             return None
         return _tree_rss_mb(pid)
+
+    def _dirty_memory_mb(self, branch_id: str) -> Optional[float]:
+        """Soft-dirty anonymous memory of the fork's process tree, via PAGEMAP_SCAN."""
+        with self._state_lock:
+            branch = self._live_branches.get(branch_id)
+        pid = branch.pid if branch is not None else 0
+        if pid <= 0:
+            return None
+        return _tree_dirty_mb(pid)
 
     def _core_promote_snapshot(self, branch_id: str, snapshot_id: str) -> bool:
         # The checkpoint takes the virtual node's id, so the controller id and

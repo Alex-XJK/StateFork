@@ -322,9 +322,15 @@ class EnvironmentManager(ABC):
                     if self.decider.uses_resident_memory
                     else None
                 )
+                dirty = (
+                    self._dirty_memory_mb(branch_id)
+                    if self.decider.uses_dirty_memory
+                    else None
+                )
                 context = DecisionContext(
                     cumulative_exec_time=cumulative_exec_time,
                     resident_memory_mb=memory,
+                    dirty_memory_mb=dirty,
                 )
                 take_physical = self.decider.decide(context)
 
@@ -382,6 +388,15 @@ class EnvironmentManager(ABC):
 
         Only read for a decider with ``uses_resident_memory``. Return None when
         the backend cannot measure it (the default).
+        """
+        return None
+
+    def _dirty_memory_mb(self, branch_id: str) -> Optional[float]:
+        """Backend hook: memory (MB) the branch's process tree wrote since its
+        last restore or dump.
+
+        Only read for a decider with ``uses_dirty_memory``. Return None when the
+        backend cannot measure it (the default).
         """
         return None
 

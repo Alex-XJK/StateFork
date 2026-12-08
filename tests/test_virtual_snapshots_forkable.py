@@ -7,7 +7,13 @@ from typing import Optional
 
 from test_forkable_env_manager import MemoryForkableManager
 
-from decider import AlwaysFalseDecider, CostAwareDecider, DecisionContext, SmartCheckpointDecider
+from decider import (
+    AlwaysFalseDecider,
+    CostAwareDecider,
+    DecisionContext,
+    DirtyMemoryDecider,
+    SmartCheckpointDecider,
+)
 
 
 class VirtualMemoryManager(MemoryForkableManager):
@@ -148,6 +154,35 @@ class SmartCheckpointDeciderTest(unittest.TestCase):
         m = MemoryReportingManager(decider=SmartCheckpointDecider(0.001, 0.1), memory_mb=None)
         s = m.snapshot()
         self.assertFalse(m.snapshot_graph[s].is_virtual)
+
+
+class DirtyReportingManager(MemoryReportingManager):
+    def __init__(self, decider=None, dirty_mb=None) -> None:
+        super().__init__(decider=decider, memory_mb=10_000)
+        self.dirty_mb = dirty_mb
+        self.dirty_reads = 0
+
+    def _dirty_memory_mb(self, branch_id: str):
+        self.dirty_reads += 1
+        return self.dirty_mb
+
+
+class DirtyMemoryDeciderTest(unittest.TestCase):
+    def test_rule_uses_dirty_memory(self) -> None:
+        d = DirtyMemoryDecider(alpha=0.001, beta=0.1)  # 100 MB dirty -> 0.2 s
+        self.assertFalse(d.decide(DecisionContext(0.19, resident_memory_mb=0, dirty_memory_mb=100)))
+        self.assertTrue(d.decide(DecisionContext(0.2, resident_memory_mb=10_000, dirty_memory_mb=100)))
+        self.assertTrue(d.decide(DecisionContext(0.0, dirty_memory_mb=None)))
+
+    def test_manager_reads_dirty_not_resident_memory(self) -> None:
+        m = DirtyReportingManager(decider=DirtyMemoryDecider(0.001, 0.1), dirty_mb=100)
+        v = m.snapshot()
+        self.assertTrue(m.snapshot_graph[v].is_virtual)
+        self.assertEqual((m.dirty_reads, m.memory_reads), (1, 0))
+
+        other = DirtyReportingManager(decider=SmartCheckpointDecider(0.001, 0.1), dirty_mb=100)
+        other.snapshot()
+        self.assertEqual(other.dirty_reads, 0)
 
 
 if __name__ == "__main__":

@@ -9,6 +9,10 @@ class DecisionContext:
     # Resident memory (MB) of the branch's process tree; filled only for a
     # decider with ``uses_resident_memory`` on a backend that can measure it.
     resident_memory_mb: Optional[float] = None
+    # Memory (MB) written since the branch's last restore or dump (soft-dirty
+    # anonymous pages of its process tree); filled only for a decider with
+    # ``uses_dirty_memory`` on a backend that can measure it.
+    dirty_memory_mb: Optional[float] = None
 
 
 class Decider(ABC):
@@ -19,6 +23,8 @@ class Decider(ABC):
 
     # Ask the manager to measure the branch's resident memory before deciding.
     uses_resident_memory: bool = False
+    # Ask the manager to measure the branch's dirty memory before deciding.
+    uses_dirty_memory: bool = False
 
     @abstractmethod
     def decide(self, context: DecisionContext) -> bool:
@@ -141,3 +147,20 @@ class SmartCheckpointDecider(Decider):
         if context.resident_memory_mb is None:
             return True
         return self.predicted_cost(context.resident_memory_mb) <= context.cumulative_exec_time
+
+
+class DirtyMemoryDecider(SmartCheckpointDecider):
+    """SmartCheckpointDecider with the cost predicted from dirty memory.
+
+    Same rule, but ``m`` is the memory the branch's process tree wrote since
+    its last restore or dump (soft-dirty anonymous pages), which is what an
+    incremental dump writes, instead of all its resident memory.
+    """
+
+    uses_resident_memory = False
+    uses_dirty_memory = True
+
+    def decide(self, context: DecisionContext) -> bool:
+        if context.dirty_memory_mb is None:
+            return True
+        return self.predicted_cost(context.dirty_memory_mb) <= context.cumulative_exec_time
